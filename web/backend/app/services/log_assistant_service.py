@@ -479,6 +479,16 @@ def _wants_log_rows(question: str) -> bool:
 # the window already in hand, which _wants_log_rows' own callers (the
 # concept-listing/ranking/count force-resolves) have no use for at all.
 _MORE_LOGS_RE = re.compile(r"\b(\d{1,4})?\s*more\s+logs?\b", re.IGNORECASE)
+# Confirmed live as a second, immediate regression right after the above:
+# "more logs" correctly expanded to 50, but the VERY NEXT turn, a bare
+# "more" (no "log(s)" at all -- the natural way to keep asking for the
+# same thing again), silently reset back to limit=10. Anchored to the
+# WHOLE question (^...$), not a plain substring check, so this never
+# fires on "more" appearing inside a real, different, longer question
+# ("tell me more about wireless disconnections" must NOT be swept up here
+# -- that names a real topic of its own, a job for the concept-discovery
+# machinery instead, not a "show me more rows" request).
+_BARE_MORE_RE = re.compile(r"^(?:(?:give|show) me\s+)?(?:even\s+)?more(?:\s+please)?[.!?]*$", re.IGNORECASE)
 # Default when no explicit number is given ("more logs"/"give me more
 # logs" alone) -- capped at _MORE_LOGS_MAX_ROWS regardless of how large a
 # number is asked for ("500 more logs"). _MORE_LOGS_MAX_ROWS is NOT a
@@ -503,12 +513,15 @@ def _wants_more_logs(question: str) -> int | None:
     were already shown, now alongside any others) is the only grounded,
     deterministic answer available without inventing state this backend
     doesn't keep."""
-    match = _MORE_LOGS_RE.search(question.lower())
-    if not match:
-        return None
-    raw = match.group(1)
-    n = int(raw) if raw else _MORE_LOGS_DEFAULT_LIMIT
-    return min(n, _MORE_LOGS_MAX_ROWS)
+    lowered = question.strip().lower()
+    match = _MORE_LOGS_RE.search(lowered)
+    if match:
+        raw = match.group(1)
+        n = int(raw) if raw else _MORE_LOGS_DEFAULT_LIMIT
+        return min(n, _MORE_LOGS_MAX_ROWS)
+    if _BARE_MORE_RE.match(lowered):
+        return _MORE_LOGS_DEFAULT_LIMIT
+    return None
 
 
 # A second, separate regression found right after fixing the first one:
