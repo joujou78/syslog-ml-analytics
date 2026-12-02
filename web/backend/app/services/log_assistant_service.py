@@ -1432,14 +1432,43 @@ def _detect_relative_day_shift(question: str) -> int | None:
     unchanged. A plain exact-substring check (same style as
     _PERIOD_PHRASE_ALIASES) can't recover a typo this garbled; a
     similarity-ratio check against the real word can, without needing to
-    enumerate every possible misspelling by hand."""
-    n_days_ago = _N_DAYS_AGO_RE.search(question.lower())
-    if n_days_ago:
-        raw = n_days_ago.group(1)
+    enumerate every possible misspelling by hand.
+
+    Uses _N_UNITS_BEFORE_RE (not _N_DAYS_AGO_RE) -- a confirmed-live
+    superset covering "N day(s)/week(s) ago/before/back" (the latter unit
+    this function never recognized before: "what about last week?" fell
+    all the way through to the ORIGINAL unmodified window, re-showing the
+    very first turn's answer identically, since nothing downstream re-
+    examines query.start/end once set). The bare "last week" phrase (no
+    number at all) gets its own fixed check right after, same convention
+    as _PERIOD_PHRASE_ALIASES elsewhere -- but that list is for a
+    different question shape (an absolute, self-contained period) and
+    isn't reused here on purpose, consistent with this function's own
+    existing "separate detector" reasoning above.
+
+    EXCLUDES a question that also matches _THIS_DATE_RE ("...before this
+    date"/"...before that day") -- confirmed live as a real, reproduced
+    double-shift bug: "the same device one week befor this date" matches
+    _N_UNITS_BEFORE_RE same as a bare "one week before" would, but an
+    explicit "this date" anchor is _resolve_log_listing_date_filter's own,
+    more specific territory (it anchors on the window's ORIGINAL start,
+    computed later in ask()) -- letting THIS function also fire shifted
+    the window back 7 days here first, then _resolve_log_listing_date_
+    filter shifted the ALREADY-SHIFTED start back another 7, landing two
+    weeks back instead of one. The two mechanisms' scopes are meant to be
+    disjoint: a bare relative amount with no anchor phrase belongs here,
+    an explicitly anchored one belongs there."""
+    lowered = question.lower()
+    units_before = _N_UNITS_BEFORE_RE.search(lowered)
+    if units_before and not _THIS_DATE_RE.search(lowered):
+        raw, unit = units_before.groups()
         n = int(raw) if raw.isdigit() else _NUMBER_WORDS[raw]
-        if 1 <= n <= _MAX_N_DAYS_AGO:
-            return n
-    for word in re.findall(r"[a-z]+", question.lower()):
+        days = n * 7 if unit.lower() == "week" else n
+        if 1 <= days <= _MAX_N_DAYS_AGO:
+            return days
+    if _LAST_WEEK_SHIFT_RE.search(lowered):
+        return 7
+    for word in re.findall(r"[a-z]+", lowered):
         # Length-gated so a short, common word (e.g. "yet", "fry") can't
         # drift into a false-positive match purely by being short enough
         # for the ratio to tolerate -- "yesterday" is 9 letters, so this
@@ -1447,6 +1476,9 @@ def _detect_relative_day_shift(question: str) -> int | None:
         if len(word) >= 6 and SequenceMatcher(None, word, "yesterday").ratio() >= 0.75:
             return 1
     return None
+
+
+_LAST_WEEK_SHIFT_RE = re.compile(r"\blast week\b", re.IGNORECASE)
 
 
 # D[D]-M[M]-YYYY or D[D]/M[M]/YYYY -- confirmed live as this user's own
@@ -1471,6 +1503,70 @@ def _parse_explicit_date(text: str) -> datetime | None:
         return datetime(year, month, day, tzinfo=timezone.utc)
     except ValueError:
         return None
+
+
+# "between <date1> and <date2>" -- a full WINDOW REPLACEMENT for an
+# already-explicit source_ip+start+end window, a different shape than
+# _detect_relative_day_shift's single-anchor relative shift: the user
+# named two actual calendar dates spanning potentially many days, not a
+# relative amount to shift the existing narrow time-of-day window by.
+# Year is OPTIONAL in each token (confirmed live: "between 20/11 and
+# 2/12" named no year at all) -- defaults to the existing window's own
+# year when omitted, same day-first-when-unambiguous convention as
+# _parse_explicit_date, but kept as a SEPARATE regex/parser rather than
+# reusing _EXPLICIT_DATE_RE directly, since that one requires an exact
+# 4-digit year and is already relied on elsewhere exactly as strict.
+_BETWEEN_DATES_RE = re.compile(
+    r"\bbetween\s+(\d{1,2}[-/]\d{1,2}(?:[-/]\d{2,4})?)\s+and\s+(\d{1,2}[-/]\d{1,2}(?:[-/]\d{2,4})?)\b",
+    re.IGNORECASE,
+)
+_DATE_TOKEN_RE = re.compile(r"^(\d{1,2})[-/](\d{1,2})(?:[-/](\d{2,4}))?$")
+
+
+def _parse_date_token(token: str, default_year: int) -> datetime | None:
+    match = _DATE_TOKEN_RE.match(token)
+    if not match:
+        return None
+    a, b, year_raw = match.groups()
+    a, b = int(a), int(b)
+    year = default_year
+    if year_raw:
+        year = int(year_raw) + 2000 if len(year_raw) == 2 else int(year_raw)
+    day, month = (a, b) if a > 12 else (b, a) if b > 12 else (a, b)
+    try:
+        return datetime(year, month, day, tzinfo=timezone.utc)
+    except ValueError:
+        return None
+
+
+def _detect_explicit_window_override(
+    question: str, now: datetime, existing_start: datetime | None,
+) -> tuple[datetime, datetime] | None:
+    """Confirmed live as a real, reproduced gap: "between 20/11 and 2/12"
+    (asked right after a "what about last week?" that itself had no
+    effect yet, in the same thread) was silently ignored entirely -- every
+    deterministic path, the single-window explain-anomaly force-resolve
+    included, fell back to the ORIGINAL unmodified window, re-showing the
+    very first turn's answer identically for a third time in the same
+    conversation. Spans whole days end to end (`end` is exclusive, one day
+    past the later date, so that date's own full day is included) rather
+    than preserving the original narrow time-of-day slice -- the user
+    named two actual calendar dates, which only makes sense as "show me
+    this whole span," not "same 25 minutes, shifted." If the two parsed
+    dates come out reversed (typed out of order), they're swapped rather
+    than treated as invalid -- there's no ambiguity worth rejecting a
+    clearly-intended range over."""
+    match = _BETWEEN_DATES_RE.search(question)
+    if not match:
+        return None
+    default_year = (existing_start or now).year
+    d1 = _parse_date_token(match.group(1), default_year)
+    d2 = _parse_date_token(match.group(2), default_year)
+    if not d1 or not d2:
+        return None
+    if d1 > d2:
+        d1, d2 = d2, d1
+    return d1, d2 + timedelta(days=1)
 
 
 # Same units as _N_DAYS_AGO_RE, but naming an EXPLICIT anchor ("one week
@@ -4232,10 +4328,18 @@ async def ask(os_client: OpenSearch, ch_client, query: LogAssistantQuery, db: As
     # own absolute boundary independently of query.start/end regardless, so
     # this never conflicts with it.
     if query.source_ip and query.start and query.end:
-        day_shift = _detect_relative_day_shift(query.question)
-        if day_shift:
-            shift = timedelta(days=day_shift)
-            query = query.model_copy(update={"start": query.start - shift, "end": query.end - shift})
+        # Checked BEFORE the relative day-shift below -- an explicit
+        # "between <date1> and <date2>" names a full replacement window,
+        # a more specific signal than a relative shift, and the two never
+        # both match the same real question anyway.
+        window_override = _detect_explicit_window_override(query.question, now, query.start)
+        if window_override:
+            query = query.model_copy(update={"start": window_override[0], "end": window_override[1]})
+        else:
+            day_shift = _detect_relative_day_shift(query.question)
+            if day_shift:
+                shift = timedelta(days=day_shift)
+                query = query.model_copy(update={"start": query.start - shift, "end": query.end - shift})
     # Confirmed live as a real gap: see ask_total_timeout_seconds' own
     # comment in config.py for the full incident (a multi-round tool-
     # calling exchange crossed nginx's 300s proxy_read_timeout even though
