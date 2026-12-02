@@ -464,6 +464,53 @@ def _wants_log_rows(question: str) -> bool:
     return any(marker in lowered for marker in _LOG_ROWS_MARKERS)
 
 
+# Confirmed live as a real, reproduced gap on net-flow: "give me more
+# logs", "more logs", and "50 more logs" -- three separate follow-ups in
+# the same conversation, all on an ALREADY-EXPLICIT source_ip+start+end
+# window -- each got the IDENTICAL 10-row answer again, because none of
+# them match any _LOG_ROWS_MARKERS phrase, so they all fell straight back
+# into the single-window explain-anomaly force-resolve below, which
+# hardcoded limit=10 on every call regardless of what was asked. There was
+# no bug in WHICH rows it fetched (_fetch_window_hits is deterministic and
+# unranked -- see its own docstring), only in the fixed cap never
+# adjusting to a request for more. Deliberately a SEPARATE marker/function
+# from _wants_log_rows, not folded into it: "more logs" names no new
+# topic, device, or date of its own -- it only asks for a bigger limit on
+# the window already in hand, which _wants_log_rows' own callers (the
+# concept-listing/ranking/count force-resolves) have no use for at all.
+_MORE_LOGS_RE = re.compile(r"\b(\d{1,4})?\s*more\s+logs?\b", re.IGNORECASE)
+# Default when no explicit number is given ("more logs"/"give me more
+# logs" alone) -- capped at _MORE_LOGS_MAX_ROWS regardless of how large a
+# number is asked for ("500 more logs"). _MORE_LOGS_MAX_ROWS is NOT a
+# readability cap like _LISTING_CONCEPT_MAX_ROWS elsewhere in this file --
+# it's LogAssistantQuery.limit's own hard schema ceiling (`le=50`, see
+# schemas/log_assistant.py): this value is fed straight into a
+# LogAssistantQuery construction below, so anything above 50 would raise
+# a validation error instead of silently clamping, crashing the request
+# rather than just capping the result size.
+_MORE_LOGS_DEFAULT_LIMIT = 50
+_MORE_LOGS_MAX_ROWS = 50
+
+
+def _wants_more_logs(question: str) -> int | None:
+    """The limit to re-fetch the SAME already-explicit window with, or
+    None if this question doesn't ask for more rows at all. Returns a
+    bigger limit, not an offset/"next page" -- this file is fully
+    stateless (only question/answer TEXT survives between turns, see
+    ConversationTurn's own docstring), so there's no reliable way to know
+    exactly which specific rows a previous turn already showed; asking
+    for MORE rows total (which necessarily still includes whichever ones
+    were already shown, now alongside any others) is the only grounded,
+    deterministic answer available without inventing state this backend
+    doesn't keep."""
+    match = _MORE_LOGS_RE.search(question.lower())
+    if not match:
+        return None
+    raw = match.group(1)
+    n = int(raw) if raw else _MORE_LOGS_DEFAULT_LIMIT
+    return min(n, _MORE_LOGS_MAX_ROWS)
+
+
 # A second, separate regression found right after fixing the first one:
 # excluding "show me"-style questions wasn't enough, because the real
 # problem is the inverse of what that fix assumed. "what's going on with
@@ -4565,7 +4612,7 @@ async def ask(os_client: OpenSearch, ch_client, query: LogAssistantQuery, db: As
     ):
         explain_sub_query = LogAssistantQuery(
             question=query.question[:1000], source_ip=query.source_ip, vendor=query.vendor,
-            start=query.start, end=query.end, limit=10,
+            start=query.start, end=query.end, limit=_wants_more_logs(query.question) or 10,
         )
         explain_hits = await _fetch_window_hits(os_client, explain_sub_query)
         if explain_hits:
