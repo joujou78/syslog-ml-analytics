@@ -4581,7 +4581,45 @@ async def ask(os_client: OpenSearch, ch_client, query: LogAssistantQuery, db: As
             )
             return AskResponse(answer=answer, sources=explain_hits, model=settings.ollama_chat_model)
         note = await build_coverage_note(ch_client, explain_sub_query, explain_hits)
-        return AskResponse(answer=note or "No related log lines were found.", sources=[], model=settings.ollama_chat_model)
+        if note:
+            # Confirmed live as a real, reproduced dead end: the user asked
+            # a direct, reasonable follow-up ("more info first 10 logs")
+            # after this exact note and got the IDENTICAL "haven't been
+            # indexed yet" note a second time, with no path through this
+            # feature to ever actually see the real data -- build_coverage_
+            # note's own non-None return already means REAL matching rows
+            # were confirmed to exist in ClickHouse (see its own
+            # total_count==0 -> None branch); the only reason OpenSearch
+            # came back empty is indexer lag/scope, not a genuine absence
+            # of data. log_search_service.search_logs queries ClickHouse
+            # DIRECTLY, with zero dependency on the OpenSearch index being
+            # caught up -- falling back to it here turns a dead end into a
+            # real, grounded answer instead of repeating the same
+            # diagnostic note and sending the user elsewhere to look
+            # themselves.
+            fallback_rows = await asyncio.to_thread(
+                log_search_service.search_logs, ch_client, source_ip=query.source_ip, vendor=query.vendor,
+                start=query.start, end=query.end, limit=_LISTING_CONCEPT_MAX_ROWS,
+            )
+            if fallback_rows.items:
+                device_label = fallback_rows.items[0].hostname
+                when_label = f"between {query.start.strftime('%Y-%m-%d %H:%M:%S')} and {query.end.strftime('%Y-%m-%d %H:%M:%S')} UTC"
+                answer = (
+                    f"{note}\n\nShowing the raw data directly from ClickHouse instead (unranked, not "
+                    f"semantically filtered -- that needs the index this window isn't in yet):\n\n"
+                    + _log_listing_plain_answer(fallback_rows.items, device_label, when_label, fallback_rows.has_more)
+                )
+                log.info(
+                    "Log Assistant fell back to a direct ClickHouse fetch after an empty OpenSearch "
+                    "result with confirmed real data (indexer lag) -- source_ip=%r window=%s..%s -> "
+                    "%d row(s)",
+                    query.source_ip, query.start, query.end, len(fallback_rows.items),
+                )
+                return AskResponse(
+                    answer=answer, sources=_log_entries_to_hits(fallback_rows.items), model=settings.ollama_chat_model,
+                )
+            return AskResponse(answer=note, sources=[], model=settings.ollama_chat_model)
+        return AskResponse(answer="No related log lines were found.", sources=[], model=settings.ollama_chat_model)
 
     # A new capability, not a bug-fix retrofit -- built deterministic from
     # the start rather than waiting for a live incident to show the model
