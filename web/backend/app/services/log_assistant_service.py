@@ -456,6 +456,16 @@ _LOG_ROWS_MARKERS = (
     # overview question like "what is happening today"), a different
     # intent this must not collide with.
     "what are", "what were",
+    # Proactive coverage, not a reactive live-bug fix (requested directly:
+    # cover the realistic phrasing range an audit/network/telecom engineer
+    # or NOC/support analyst would actually type) -- every one of these is
+    # a full compound phrase, not a bare generic verb, same discipline as
+    # every marker list in this file: a bare "pull"/"fetch"/"dump"/"find"
+    # alone would be far too easy to collide with an unrelated sentence
+    # that happens to contain that verb for a different reason.
+    "pull up the logs", "pull the logs", "fetch the logs", "get me the logs", "retrieve the logs",
+    "dump the logs", "print the logs", "find the logs", "search the logs", "look up the logs",
+    "bring up the logs", "raw logs", "give me the raw",
 )
 
 
@@ -488,7 +498,15 @@ _MORE_LOGS_RE = re.compile(r"\b(\d{1,4})?\s*more\s+logs?\b", re.IGNORECASE)
 # ("tell me more about wireless disconnections" must NOT be swept up here
 # -- that names a real topic of its own, a job for the concept-discovery
 # machinery instead, not a "show me more rows" request).
-_BARE_MORE_RE = re.compile(r"^(?:(?:give|show) me\s+)?(?:even\s+)?more(?:\s+please)?[.!?]*$", re.IGNORECASE)
+# Proactive coverage added alongside the above (requested directly, not a
+# reactive live-bug fix): a handful of other natural, whole-question
+# "keep showing me more" continuations a NOC/support analyst would type.
+# Still anchored to the WHOLE question, same reasoning as above.
+_BARE_MORE_RE = re.compile(
+    r"^(?:(?:give|show) me\s+)?(?:even\s+)?more(?:\s+please)?[.!?]*$"
+    r"|^(?:keep going|continue|load more|show more|full list|complete list|don'?t truncate)[.!?]*$",
+    re.IGNORECASE,
+)
 # Default when no explicit number is given ("more logs"/"give me more
 # logs" alone) -- capped at _MORE_LOGS_MAX_ROWS regardless of how large a
 # number is asked for ("500 more logs"). _MORE_LOGS_MAX_ROWS is NOT a
@@ -546,7 +564,14 @@ def _wants_more_logs(question: str) -> int | None:
 # in it to go on; a longer, topical question that merely mentions a period
 # is not bare and must not be forced toward count_events just because of
 # that mention.
-_COUNT_INTENT_MARKERS = ("how many", "how much", "count of", "number of", "total of", "total number")
+_COUNT_INTENT_MARKERS = (
+    "how many", "how much", "count of", "number of", "total of", "total number",
+    # Proactive coverage (requested directly, not a reactive live-bug fix):
+    # the realistic phrasing range an audit/network/telecom engineer or
+    # NOC/support analyst would type for the identical counting intent.
+    "sum of", "tally of", "frequency of", "occurrences of", "instances of",
+    "give me a count", "what's the total", "how often", "how frequently",
+)
 
 
 def _wants_count(question: str) -> bool:
@@ -581,6 +606,17 @@ _RANKING_MARKERS = (
     # disconnection") -- unlike "other devices", which has no topic of its own
     # and needs the separate previous-answer-based mechanism instead.
     "more device", "more vendor",
+    # Proactive coverage (requested directly, not a reactive live-bug fix):
+    # the realistic phrasing range an audit/network/telecom engineer or
+    # NOC/support analyst would type for the identical ranking intent.
+    # Full compound phrases, not bare generic words ("biggest"/"leading"/
+    # "main" alone would be far too easy to collide with an unrelated
+    # sentence) -- same discipline as every marker list in this file.
+    # Deliberately NOT "busiest"/"noisiest" here: those already correctly
+    # resolve via list_devices (a different, existing tool), not the
+    # concept-ranking machinery this marker set gates.
+    "biggest offender", "leading cause of", "main contributor", "primary source of",
+    "heaviest talker", "rank the devices", "sort the devices by", "order the devices by",
 )
 
 
@@ -637,6 +673,14 @@ _OTHER_DEVICES_MARKERS = (
     # single-window explain-anomaly force-resolve, re-explaining the exact
     # same original anomaly window again.
     "different device", "different devices",
+    # Proactive coverage (requested directly, not a reactive live-bug fix):
+    # the realistic phrasing range an audit/network/telecom engineer or
+    # NOC/support analyst would type for the identical "is this isolated
+    # or widespread" intent.
+    "other sites", "other links", "any other site", "any other link",
+    "across the network", "network-wide", "fleet-wide", "anywhere else",
+    "is this isolated", "isolated incident", "widespread", "recurring elsewhere",
+    "same pattern elsewhere",
 )
 
 
@@ -1370,6 +1414,12 @@ def _relative_time_bounds(now: datetime) -> dict[str, tuple[datetime, datetime]]
     last_month_start = now - timedelta(days=60)
     hour_start = now - timedelta(hours=1)
     last_hour_start = now - timedelta(hours=2)
+    # Proactive coverage (requested directly, not a reactive live-bug fix):
+    # "last N hours" is extremely common NOC/on-call phrasing ("what
+    # happened in the last 24 hours") that neither the day-granularity
+    # phrases above nor _N_UNITS_BEFORE_RE (day/week units only) covered at
+    # all. Trailing windows ending at `now`, same semantics as every other
+    # entry here.
     return {
         "today": (today_start, now),
         "yesterday": (yesterday_start, today_start),
@@ -1379,6 +1429,9 @@ def _relative_time_bounds(now: datetime) -> dict[str, tuple[datetime, datetime]]
         "last month": (last_month_start, month_start),
         "this hour": (hour_start, now),
         "last hour": (last_hour_start, hour_start),
+        "last 12 hours": (now - timedelta(hours=12), now),
+        "last 24 hours": (now - timedelta(hours=24), now),
+        "last 48 hours": (now - timedelta(hours=48), now),
     }
 
 
@@ -1421,6 +1474,15 @@ _PERIOD_PHRASE_ALIASES: list[tuple[str, tuple[str, ...]]] = [
     ("last month", ("last month",)),
     ("this hour", ("this hour", "past hour")),
     ("last hour", ("last hour",)),
+    # Proactive coverage (requested directly, not a reactive live-bug fix) --
+    # see _relative_time_bounds' own comment for why these were missing.
+    ("last 12 hours", ("last 12 hours", "past 12 hours")),
+    # "overnight" deliberately excluded here -- it doesn't actually mean
+    # "the last 24 hours" (more like a specific ~10pm-6am span), and
+    # labeling an answer "last 24 hours" when the user said "overnight"
+    # would misstate what was actually checked.
+    ("last 24 hours", ("last 24 hours", "past 24 hours")),
+    ("last 48 hours", ("last 48 hours", "past 48 hours")),
 ]
 
 _NUMBER_WORDS = {
@@ -2231,6 +2293,16 @@ _ANOMALY_SUMMARY_ALL_TIME_CAVEAT = (
 _INCIDENT_MARKERS = (
     "incident", "root cause", "what caused", "correlated", "bigger issue", "cascade", "related anomal",
     "what is happening", "what's happening", "whats happening", "what's going on", "whats going on",
+    # Proactive coverage (requested directly, not a reactive live-bug fix):
+    # the realistic phrasing range an audit/network/telecom engineer or
+    # NOC/support analyst would type for the identical "give me a status
+    # overview" intent, same precedent as the existing "what's happening"/
+    # "what's going on" entries just above (and the same known tension they
+    # already carry: this fires ahead of the device-scoped explain-anomaly
+    # path too, by existing design, not something new introduced here).
+    "any issues", "anything wrong", "is everything ok", "is everything okay",
+    "health check", "status check", "any red flags", "anything unusual",
+    "flag anything", "any anomalies today", "any problems",
 )
 
 
